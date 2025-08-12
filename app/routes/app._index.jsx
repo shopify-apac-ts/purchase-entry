@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useFetcher, useLoaderData } from "@remix-run/react";
+import { useFetcher, useLoaderData, useNavigate, useSearchParams } from "@remix-run/react";
 import {
   Page,
   Layout,
@@ -27,12 +27,51 @@ export const loader = async ({ request }) => {
   const { admin } = await authenticate.admin(request);
 
   try {
-    // Fetch data from localhost:3000 with POST command and mysql-command header
+    // Get search parameters from URL
+    const url = new URL(request.url);
+    const searchCustomer = url.searchParams.get('searchCustomer');
+    const searchPurchaseRequestId = url.searchParams.get('searchPurchaseRequestId');
+    const searchGender = url.searchParams.get('searchGender');
+    
+    // Build MySQL query with optional search filters
+    let sqlQuery = 'SELECT * FROM entry_sheet';
+    const conditions = [];
+    
+    if (searchCustomer && searchCustomer.trim()) {
+      const escapedSearch = searchCustomer.replace(/'/g, "''"); // Basic SQL escaping
+      conditions.push(`customer_name LIKE '%${escapedSearch}%'`);
+    }
+    
+    if (searchPurchaseRequestId && searchPurchaseRequestId.trim()) {
+      const escapedSearch = searchPurchaseRequestId.replace(/'/g, "''"); // Basic SQL escaping
+      conditions.push(`purchase_request_id LIKE '%${escapedSearch}%'`);
+    }
+    
+    if (searchGender && searchGender.trim()) {
+      const escapedSearch = searchGender.replace(/'/g, "''"); // Basic SQL escaping
+      conditions.push(`customer_gender = '${escapedSearch}'`);
+    }
+    
+    if (conditions.length > 0) {
+      sqlQuery += ` WHERE ${conditions.join(' AND ')}`;
+    }
+    
+    // Fetch data from localhost:3000 with POST command using structured format like UPDATE
     const mysqlResponse = await fetch('http://localhost:3000', {
       method: 'POST',
       headers: {
-        'mysql-command': 'SELECT * FROM entry_sheet'
-      }
+        'Content-Type': 'application/json',
+        'mysql-command': 'SELECT'
+      },
+      body: JSON.stringify({
+        command: sqlQuery,
+        action: 'select',
+        searchParams: {
+          searchCustomer,
+          searchPurchaseRequestId,
+          searchGender
+        }
+      })
     });
 
     // Capture the response
@@ -196,6 +235,112 @@ export const action = async ({ request }) => {
     }
   }
   
+  if (actionType === 'syncCustomerData') {
+    try {
+      const customerId = formData.get('customerId');
+      const recordId = formData.get('recordId');
+      
+      // Fetch customer data with metafields from Shopify
+      const customerResponse = await admin.graphql(
+        `#graphql
+          query getCustomerWithMetafields($id: ID!) {
+            customer(id: $id) {
+              id
+              displayName
+              metafields(first: 10, namespace: "custom") {
+                edges {
+                  node {
+                    key
+                    value
+                    namespace
+                  }
+                }
+              }
+            }
+          }`,
+        {
+          variables: {
+            id: customerId
+          },
+          apiVersion: "2025-07"
+        }
+      );
+
+      const customerData = await customerResponse.json();
+      
+      if (customerData.data?.customer) {
+        const customer = customerData.data.customer;
+        const metafields = customer.metafields.edges;
+        
+        // Extract metafield values
+        const customerIdMetafield = metafields.find(({ node }) => node.key === 'customer_id');
+        const genderMetafield = metafields.find(({ node }) => node.key === 'gender');
+        
+        const customerName = customer.displayName;
+        const customCustomerId = customerIdMetafield?.node?.value || '';
+        const customerGender = genderMetafield?.node?.value || '';
+        
+        // Build UPDATE command for syncing customer data
+        const updateFields = [];
+        if (customerName) updateFields.push(`customer_name = '${customerName.replace(/'/g, "''")}'`);
+        if (customCustomerId) updateFields.push(`customer_id = '${String(customCustomerId).replace(/'/g, "''")}'`);
+        if (customerGender) updateFields.push(`customer_gender = '${customerGender.replace(/'/g, "''")}'`);
+        
+        if (updateFields.length > 0) {
+          const sqlCommand = `UPDATE entry_sheet SET ${updateFields.join(', ')} WHERE purchase_request_id = '${recordId}'`;
+          
+          // Update MySQL with synced customer data
+          const updateResponse = await fetch('http://localhost:3000', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'mysql-command': 'UPDATE'
+            },
+            body: JSON.stringify({
+              command: sqlCommand,
+              purchase_request_id: recordId,
+              updateData: {
+                customer_name: customerName,
+                customer_id: customCustomerId,
+                customer_gender: customerGender
+              }
+            })
+          });
+
+          const updateData = await updateResponse.json();
+          
+          return {
+            success: true,
+            message: 'Customer data synced successfully',
+            data: updateData,
+            syncedData: {
+              customer_name: customerName,
+              customer_id: customCustomerId,
+              customer_gender: customerGender
+            }
+          };
+        } else {
+          return {
+            success: true,
+            message: 'No customer data to sync',
+            syncedData: {}
+          };
+        }
+      } else {
+        return {
+          success: false,
+          error: 'Failed to fetch customer data from Shopify'
+        };
+      }
+    } catch (error) {
+      console.error('Error syncing customer data:', error);
+      return {
+        success: false,
+        error: error.message
+      };
+    }
+  }
+  
   if (actionType === 'updateRecord') {
     try {
       // Get the update data from form
@@ -271,10 +416,20 @@ const REFERRAL_SOURCE_OPTIONS = [
   { label: 'UM振込', value: 'UM振込' }
 ];
 
+// Gender options for search
+const GENDER_OPTIONS = [
+  { label: 'All Genders', value: '' },
+  { label: '男性', value: '男性' },
+  { label: '女性', value: '女性' },
+  { label: '回答せず', value: '回答せず' }
+];
+
 export default function Index() {
   const fetcher = useFetcher();
   const shopify = useAppBridge();
   const loaderData = useLoaderData();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   
   // Modal and editing state
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -292,6 +447,11 @@ export default function Index() {
   
   // Add new entry state
   const [isAddingEntry, setIsAddingEntry] = useState(false);
+  
+  // Search state
+  const [searchCustomerName, setSearchCustomerName] = useState('');
+  const [searchPurchaseRequestId, setSearchPurchaseRequestId] = useState('');
+  const [searchGender, setSearchGender] = useState('');
 //  const isLoading =
 //    ["loading", "submitting"].includes(fetcher.state) &&
 //    fetcher.formMethod === "POST";
@@ -377,6 +537,15 @@ export default function Index() {
           }, 1000); // Small delay to show the success toast first
         }
         
+        // Handle customer data sync
+        if (fetcher.data.syncedData) {
+          console.log('Customer data synced:', fetcher.data.syncedData);
+          const syncedFields = Object.keys(fetcher.data.syncedData).filter(key => fetcher.data.syncedData[key]);
+          if (syncedFields.length > 0) {
+            shopify.toast.show(`📋 Synced: ${syncedFields.join(', ')}`);
+          }
+        }
+        
         // Optionally reload the page data to show updated values
         // window.location.reload(); // Uncomment if you want to refresh the data
       } else if (fetcher.data.error) {
@@ -396,6 +565,10 @@ export default function Index() {
     delete editableData.purchase_request_id;
     delete editableData.created_at;
     delete editableData.updated_at;
+    // Remove Shopify-synced fields (non-editable)
+    delete editableData.customer_name;
+    delete editableData.customer_id;
+    delete editableData.customer_gender;
     
     setEditFormData(editableData);
     setOriginalFormData({ ...editableData }); // Store a copy of original values
@@ -434,8 +607,9 @@ export default function Index() {
     // Update the form data with the selected customer ID
     handleFormChange('shopify_customer_id', customerId);
     
-    // Immediately update MySQL with the selected customer
+    // Immediately update MySQL with the selected customer and sync customer data
     updateCustomerInMySQL(customerId);
+    syncCustomerDataToMySQL(customerId);
   };
 
   const updateCustomerInMySQL = async (customerId) => {
@@ -502,6 +676,25 @@ export default function Index() {
     }
   };
 
+  const syncCustomerDataToMySQL = async (customerId) => {
+    if (!selectedRecord?.purchase_request_id || !customerId) return;
+    
+    try {
+      // Create form data for customer data sync
+      const formData = new FormData();
+      formData.append('actionType', 'syncCustomerData');
+      formData.append('customerId', customerId);
+      formData.append('recordId', selectedRecord.purchase_request_id);
+      
+      // Submit the customer data sync
+      fetcher.submit(formData, { method: 'POST' });
+      
+    } catch (error) {
+      console.error('Error syncing customer data:', error);
+      shopify.toast.show('Error syncing customer data', { isError: true });
+    }
+  };
+
   const getChangedFields = () => {
     const changedFields = {};
     
@@ -548,6 +741,62 @@ export default function Index() {
 
   const generateProduct = () => fetcher.submit({}, { method: "POST" });
 
+  // Search handler functions
+  const handleSearch = () => {
+    const newSearchParams = new URLSearchParams(searchParams);
+    
+    // Handle customer name search
+    if (searchCustomerName.trim()) {
+      newSearchParams.set('searchCustomer', searchCustomerName.trim());
+    } else {
+      newSearchParams.delete('searchCustomer');
+    }
+    
+    // Handle purchase request ID search
+    if (searchPurchaseRequestId.trim()) {
+      newSearchParams.set('searchPurchaseRequestId', searchPurchaseRequestId.trim());
+    } else {
+      newSearchParams.delete('searchPurchaseRequestId');
+    }
+    
+    // Handle gender search
+    if (searchGender.trim()) {
+      newSearchParams.set('searchGender', searchGender.trim());
+    } else {
+      newSearchParams.delete('searchGender');
+    }
+    
+    navigate(`?${newSearchParams.toString()}`);
+  };
+
+  const handleClearSearch = () => {
+    setSearchCustomerName('');
+    setSearchPurchaseRequestId('');
+    setSearchGender('');
+    const newSearchParams = new URLSearchParams(searchParams);
+    newSearchParams.delete('searchCustomer');
+    newSearchParams.delete('searchPurchaseRequestId');
+    newSearchParams.delete('searchGender');
+    navigate(`?${newSearchParams.toString()}`);
+  };
+
+  // Initialize search fields from URL params on load
+  useEffect(() => {
+    const customerParam = searchParams.get('searchCustomer');
+    const purchaseRequestParam = searchParams.get('searchPurchaseRequestId');
+    const genderParam = searchParams.get('searchGender');
+    
+    if (customerParam) {
+      setSearchCustomerName(customerParam);
+    }
+    if (purchaseRequestParam) {
+      setSearchPurchaseRequestId(purchaseRequestParam);
+    }
+    if (genderParam) {
+      setSearchGender(genderParam);
+    }
+  }, [searchParams]);
+
   return (
     <Page>
       <TitleBar title="[Demo] Purchase Entry Management">
@@ -558,6 +807,77 @@ export default function Index() {
             <Card>
               <BlockStack gap="500">
                 
+                {/* Search Section */}
+                <BlockStack gap="300">
+                  <Text as="h3" variant="headingMd">
+                    Search & Filter
+                  </Text>
+                  <InlineStack gap="300" align="start" blockAlign="end" wrap={false}>
+                    <div style={{ width: '250px' }}>
+                      <TextField
+                        label="Search by Customer Name"
+                        value={searchCustomerName}
+                        onChange={setSearchCustomerName}
+                        placeholder="Enter customer name..."
+                        clearButton
+                        onClearButtonClick={() => setSearchCustomerName('')}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            handleSearch();
+                          }
+                        }}
+                      />
+                    </div>
+                    <div style={{ width: '200px' }}>
+                      <TextField
+                        label="Search by Purchase Request ID"
+                        value={searchPurchaseRequestId}
+                        onChange={setSearchPurchaseRequestId}
+                        placeholder="Enter request ID..."
+                        clearButton
+                        onClearButtonClick={() => setSearchPurchaseRequestId('')}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            handleSearch();
+                          }
+                        }}
+                      />
+                    </div>
+                    <div style={{ width: '150px' }}>
+                      <Select
+                        label="Search by Gender"
+                        options={GENDER_OPTIONS}
+                        value={searchGender}
+                        onChange={setSearchGender}
+                      />
+                    </div>
+                    <Button 
+                      onClick={() => handleSearch()}
+                      tone="success"
+                      loading={fetcher.state === 'loading'}
+                    >
+                      Search
+                    </Button>
+                    <Button 
+                      onClick={() => handleClearSearch()}
+                      variant="secondary"
+                    >
+                      Clear All
+                    </Button>
+                  </InlineStack>
+                  
+                  {/* Active Filters Display */}
+                  {(searchCustomerName || searchPurchaseRequestId || searchGender) && (
+                    <Text as="p" variant="bodyMd" tone="subdued">
+                      🔍 Active filters: {[
+                        searchCustomerName && `Customer: "${searchCustomerName}"`,
+                        searchPurchaseRequestId && `Request ID: "${searchPurchaseRequestId}"`,
+                        searchGender && `Gender: "${searchGender}"`
+                      ].filter(Boolean).join(' • ')}
+                    </Text>
+                  )}
+                </BlockStack>
+
                 {/* MySQL Data Display Section */}
                 {loaderData?.mysqlData?.result?.data && Array.isArray(loaderData.mysqlData.result.data) && (
                   <BlockStack gap="200">
@@ -651,41 +971,6 @@ export default function Index() {
               </BlockStack>
             </Card>
           </Layout.Section>
-          <Layout.Section variant="oneThird">
-            <BlockStack gap="500">
-              <Card>
-                <BlockStack gap="200">
-                  <Text as="h2" variant="headingMd">
-                    Next steps
-                  </Text>
-                  <List>
-                    <List.Item>
-                      Build an{" "}
-                      <Link
-                        url="https://shopify.dev/docs/apps/getting-started/build-app-example"
-                        target="_blank"
-                        removeUnderline
-                      >
-                        {" "}
-                        example app
-                      </Link>{" "}
-                      to get started
-                    </List.Item>
-                    <List.Item>
-                      Explore Shopify’s API with{" "}
-                      <Link
-                        url="https://shopify.dev/docs/apps/tools/graphiql-admin-api"
-                        target="_blank"
-                        removeUnderline
-                      >
-                        GraphiQL
-                      </Link>
-                    </List.Item>
-                  </List>
-                </BlockStack>
-              </Card>
-            </BlockStack>
-          </Layout.Section>
         </Layout>
       </BlockStack>
 
@@ -713,7 +998,7 @@ export default function Index() {
                 Editing Record (ID: {selectedRecord.purchase_request_id || 'N/A'})
               </Text>
               <Text as="p" variant="bodyMd" tone="subdued">
-                Non-editable fields: purchase_request_id, created_at, updated_at
+                Non-editable fields: purchase_request_id, created_at, updated_at, customer_name, customer_id, customer_gender (synced from Shopify)
               </Text>
               
               {(() => {
@@ -915,6 +1200,31 @@ export default function Index() {
                 {selectedRecord.updated_at && (
                   <Text as="p" variant="bodyMd">
                     <strong>Updated At:</strong> {selectedRecord.updated_at}
+                  </Text>
+                )}
+                
+                {/* Shopify-synced fields */}
+                <Text as="h5" variant="headingSm" tone="subdued">
+                  Shopify-synced fields:
+                </Text>
+                {selectedRecord.customer_name && (
+                  <Text as="p" variant="bodyMd">
+                    <strong>Customer Name:</strong> {selectedRecord.customer_name}
+                  </Text>
+                )}
+                {selectedRecord.customer_id && (
+                  <Text as="p" variant="bodyMd">
+                    <strong>Customer ID:</strong> {selectedRecord.customer_id}
+                  </Text>
+                )}
+                {selectedRecord.customer_gender && (
+                  <Text as="p" variant="bodyMd">
+                    <strong>Customer Gender:</strong> {selectedRecord.customer_gender}
+                  </Text>
+                )}
+                {(!selectedRecord.customer_name && !selectedRecord.customer_id && !selectedRecord.customer_gender) && (
+                  <Text as="p" variant="bodyMd" tone="subdued">
+                    <em>No customer data synced yet. Select a customer to sync data from Shopify.</em>
                   </Text>
                 )}
               </BlockStack>
